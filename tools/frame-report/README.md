@@ -6,6 +6,12 @@ Run with Python 3.9 or newer. Give the log, a start (inclusive), an end
     python frame_report.py run.log 2026-01-01T09:00:00-03:00 2026-01-01T12:02:00Z sample
     python -m unittest
 
+You can also pass the ZIP produced by `larp zip-logs` directly. If it contains
+one run log under `logs/` or `bin/logs/`, the reporter reads it automatically.
+With several logs, it lists their paths. Choose the run you want with `--log-entry`.
+
+    python frame_report.py larp-logs-42.zip 2026-01-01T09:00:00-03:00 2026-01-01T12:02:00Z sample --log-entry logs/play.log
+
 This example selects two minutes starting at noon UTC. Both boundaries and
 the presentation summary timestamps must include `Z` or a numeric offset
 such as `+05:30`. Fractions of a second may contain up to six digits. The

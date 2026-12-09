@@ -1,11 +1,15 @@
 """Summarize Larp windows. A median of window P95s is not a global percentile."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import csv
 from datetime import datetime, timezone
+from io import TextIOWrapper
 import json
 from pathlib import Path
 import re
 import statistics
+from zipfile import BadZipFile, ZipFile
+from zlib import error as ZlibError
 
 HOST = {
     "ms": r"fps, ([\d.]+) ms/frame",
@@ -51,12 +55,39 @@ def timestamp(text):
         raise ValueError(f"invalid timestamp {text!r}") from exc
 
 
-def log_encoding(path):
-    """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
-    with path.open("rb") as src:
+def archive_log(archive, entry):
+    """Select a run log from the directories written by larp zip-logs."""
+    names = sorted(name for name in archive.namelist()
+                   if re.fullmatch(r"(?:bin/)?logs/[^/]+\.log", name, re.IGNORECASE))
+    if not names:
+        raise ValueError("No .log files in logs/ or bin/logs/ in this archive")
+    if entry is None:
+        if len(names) != 1:
+            raise ValueError("Choose a run with --log-entry from: " + ", ".join(names))
+        return names[0]
+    if entry not in names:
+        raise ValueError(f"Unknown log entry {entry!r}. Available: " + ", ".join(names))
+    if names.count(entry) != 1:
+        raise ValueError(f"Duplicate log entry {entry!r} in this archive")
+    return entry
+
+
+@contextmanager
+def open_log(path, entry=None):
+    with ExitStack() as stack:
+        if path.suffix.lower() == ".zip":
+            archive = stack.enter_context(ZipFile(path))
+            src = stack.enter_context(archive.open(archive_log(archive, entry)))
+        else:
+            if entry is not None:
+                raise ValueError("--log-entry requires a ZIP archive")
+            src = stack.enter_context(path.open("rb"))
+        # PowerShell logs can start with a UTF-16 byte order mark.
         mark = src.read(2)
-    # Both codecs drop the mark, which would otherwise precede the first timestamp.
-    return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        src.seek(0)
+        encoding = "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        with TextIOWrapper(src, encoding=encoding, errors="replace") as text:
+            yield text
 
 
 def windows(lines, start=None, end=None):
@@ -145,7 +176,8 @@ def summarize(rows):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("log", type=Path)
+    parser.add_argument("log", type=Path, help="a run log or larp zip-logs archive (.zip)")
+    parser.add_argument("--log-entry", metavar="PATH", help="exact log path inside a ZIP with multiple runs")
     parser.add_argument("start", help="inclusive ISO timestamp with Z or a numeric offset")
     parser.add_argument("end", help="exclusive ISO timestamp with Z or a numeric offset")
     parser.add_argument("output", type=Path)
@@ -154,9 +186,9 @@ if __name__ == "__main__":
         start, end = timestamp(args.start), timestamp(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
-        with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
+        with open_log(args.log, args.log_entry) as src:
             rows = list(windows(src, start, end))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, BadZipFile, RuntimeError, EOFError, ZlibError) as exc:
         parser.error(str(exc))
     if not rows:
         parser.error("No complete windows in this UTC range")

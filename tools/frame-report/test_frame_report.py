@@ -4,11 +4,81 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import frame_report
 
 
 class FrameTests(unittest.TestCase):
+    def test_cli_reads_the_same_run_from_a_file_or_a_bundle(self):
+        text = (
+            "2026-01-01T00:00:00Z times between presents over 2 frames: "
+            "median 10, 95th percentile 12, longest 15\n"
+            "100 fps, 10 ms/frame, 8 draws/frame; dropped per frame: 0\n"
+        )
+        bounds = ["2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log, bundle = root / "run.log", root / "larp-logs-42.zip"
+            log.write_bytes(text.encode("utf-16"))
+            with ZipFile(bundle, "w", ZIP_DEFLATED) as archive:
+                archive.writestr("logs/session.LOG", log.read_bytes())
+                archive.writestr("data/title/crashes.log", "crash details")
+                archive.writestr("logs/stacks.txt", "stack details")
+
+            def report(source, stem, *options):
+                return subprocess.run(
+                    [sys.executable, frame_report.__file__, source, *bounds, root / stem, *options],
+                    capture_output=True, text=True,
+                )
+
+            plain = report(log, "plain")
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            single = report(bundle, "single")
+            self.assertEqual(single.returncode, 0, single.stderr)
+            with ZipFile(bundle, "a") as archive:
+                archive.writestr("bin/logs/session.LOG", "another session")
+            ambiguous = report(bundle, "ambiguous")
+            self.assertEqual(ambiguous.returncode, 2)
+            for name in ("--log-entry", "logs/session.LOG", "bin/logs/session.LOG"):
+                self.assertIn(name, ambiguous.stderr)
+            selected = report(bundle, "selected", "--log-entry", "logs/session.LOG")
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            for ext in ("csv", "json"):
+                expected = (root / f"plain.{ext}").read_bytes()
+                for stem in ("single", "selected"):
+                    self.assertEqual((root / f"{stem}.{ext}").read_bytes(), expected)
+                self.assertFalse((root / f"ambiguous.{ext}").exists())
+
+    def test_archive_selection_rejects_missing_and_duplicate_log_entries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder) / "logs.zip"
+            with ZipFile(bundle, "w") as archive:
+                archive.writestr("data/title/crashes.log", "crash details")
+                with self.assertRaisesRegex(ValueError, "No .log files"):
+                    frame_report.archive_log(archive, None)
+                archive.writestr("logs/play.log", "first run")
+                with self.assertRaisesRegex(ValueError, "Unknown log entry"):
+                    frame_report.archive_log(archive, "data/title/crashes.log")
+                with self.assertWarns(UserWarning):
+                    archive.writestr("logs/play.log", "second run")
+                with self.assertRaisesRegex(ValueError, "Duplicate log entry"):
+                    frame_report.archive_log(archive, "logs/play.log")
+
+    def test_cli_rejects_a_damaged_bundle_before_writing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bundle = root / "broken.zip"
+            bundle.write_bytes(b"truncated ZIP")
+            result = subprocess.run(
+                [sys.executable, frame_report.__file__, bundle, "2026-01-01T00:00:00Z",
+                 "2026-01-01T00:01:00Z", root / "out"], capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("zip", result.stderr.lower())
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(list(root.iterdir()), [bundle])
+
     def test_weight_time_by_frames_and_keep_missing_zones_unknown(self):
         lines = [
             "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
